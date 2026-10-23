@@ -5921,6 +5921,87 @@ def git_get_toplevel(path: Optional[str] = None) -> Optional[str]:
     return topdir
 
 
+def jj_abandon_rewritten(
+    topdir: Optional[str],
+    old_tip: str,
+    new_tip: str,
+    rewritten: Optional[Dict[str, str]] = None,
+) -> None:
+    """Hide the commits that a rewrite of *old_tip* into *new_tip* replaced.
+
+    In a git repository colocated with jj, jj imports every commit HEAD has
+    pointed at, so each rewrite would otherwise leave the previous copy of
+    the series visible next to the new one.
+
+    *rewritten* maps old to new commit ids. Mutable jj commits built on a
+    replaced commit, such as another series stacked on this one, are first
+    rebased onto its new copy, as jj itself does when it rewrites a commit.
+    Then only commits that jj can still change (so not a sent/ tag), that
+    nothing else builds on, and that no bookmark holds are abandoned. Git
+    refs and objects are not touched, so backups and sent tags keep working.
+    Does nothing without jj.
+    """
+    if not topdir or not os.path.isdir(os.path.join(topdir, '.jj')):
+        return
+    jjbin = shutil.which('jj')
+    if not jjbin:
+        return
+    replaced = f'((::present({old_tip}) ~ ::{new_tip}) & mutable())'
+    if rewritten:
+        _jj_rebase_onto_rewritten(jjbin, topdir, replaced, rewritten)
+    revset = f'{replaced} ~ ::((children({replaced}) ~ {replaced}) | bookmarks())'
+    ecode, _out, err = _run_command(
+        [jjbin, '--repository', topdir, 'abandon', '--quiet', '-r', revset],
+        rundir=topdir,
+    )
+    if ecode != 0:
+        logger.debug(
+            'Could not abandon rewritten commits in jj: %s',
+            err.decode(errors='replace').strip(),
+        )
+
+
+def _jj_rebase_onto_rewritten(
+    jjbin: str, topdir: str, replaced: str, rewritten: Dict[str, str]
+) -> None:
+    # Rewrites keep every tree, so moving a child to the new copy of its
+    # parent cannot conflict.
+    ecode, out, err = _run_command(
+        [
+            jjbin,
+            '--repository',
+            topdir,
+            'log',
+            '--no-graph',
+            '-r',
+            f'(children({replaced}) ~ {replaced}) & mutable()',
+            '-T',
+            'commit_id ++ " " ++ parents.map(|p| p.commit_id()).join(" ") ++ "\\n"',
+        ],
+        rundir=topdir,
+    )
+    if ecode != 0:
+        logger.debug(
+            'Could not find commits built on the rewritten ones in jj: %s',
+            err.decode(errors='replace').strip(),
+        )
+        return
+    for line in out.decode(errors='replace').splitlines():
+        child, *parents = line.split()
+        if not any(p in rewritten for p in parents):
+            continue
+        jjargs = [jjbin, '--repository', topdir, 'rebase', '--quiet', '-s', child]
+        for parent in parents:
+            jjargs += ['-o', rewritten.get(parent, parent)]
+        ecode, _out, err = _run_command(jjargs, rundir=topdir)
+        if ecode != 0:
+            logger.debug(
+                'Could not rebase %s onto the rewritten series in jj: %s',
+                child,
+                err.decode(errors='replace').strip(),
+            )
+
+
 def git_get_gitdir(path: Optional[str] = None) -> Optional[str]:
     gitargs = ['rev-parse', '--git-dir']
     lines = git_get_command_lines(path, gitargs)
